@@ -6388,13 +6388,15 @@ const CONDITIONS = ['Brand New', 'Like New', 'Excellent', 'Good'];
   const geminiModel = () => lsGet(GEM_MODEL_STORE).trim();
   const gemErr = (kind, message) => Object.assign(new Error(message || kind), { gem: kind });
 
-  async function geminiCall(model, key, parts){
-    const ctl = new AbortController(), timer = setTimeout(() => ctl.abort(), 25000);
+  async function geminiCall(model, key, parts, opts = {}){
+    const ctl = new AbortController(), timer = setTimeout(() => ctl.abort(), opts.search ? 50000 : 25000);
     let res;
     try{
       res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(key)}`, {
         method: 'POST', headers: { 'Content-Type': 'application/json' }, signal: ctl.signal,
-        body: JSON.stringify({ contents: [{ parts }], generationConfig: { responseMimeType: 'application/json', temperature: 0.2 } })
+        body: JSON.stringify(opts.search
+          ? { contents: [{ parts }], tools: [{ google_search: {} }], generationConfig: { temperature: 0.2 } }   // web-search grounded (JSON mode is not allowed together with tools)
+          : { contents: [{ parts }], generationConfig: { responseMimeType: 'application/json', temperature: 0.2 } })
       });
     } catch(err){ throw gemErr(err && err.name === 'AbortError' ? 'timeout' : 'network'); }
     finally { clearTimeout(timer); }
@@ -6411,7 +6413,14 @@ const CONDITIONS = ['Brand New', 'Like New', 'Excellent', 'Good'];
     const text = (((data.candidates || [])[0] || {}).content || {}).parts;
     const raw = (text || []).map(p => p.text || '').join('').trim();
     if (!raw) throw gemErr('empty');
-    try{ return JSON.parse(raw.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '')); } catch(e){ throw gemErr('empty'); }
+    const meta = (((data.candidates || [])[0] || {}).groundingMetadata) || {};
+    const searched = !!((meta.webSearchQueries || []).length || (meta.groundingChunks || []).length);
+    try{
+      const a = raw.indexOf('{'), b = raw.lastIndexOf('}');
+      const out = JSON.parse(a >= 0 && b > a ? raw.slice(a, b + 1) : raw);
+      if (out && typeof out === 'object') Object.defineProperty(out, '__searched', { value: searched, enumerable: false });
+      return out;
+    } catch(e){ throw gemErr('empty'); }
   }
   const GEM_AUTO_STORE = 'vestigeGeminiAuto';
   // Asks Google which models this key can really use (model names change over time) and ranks the fast "flash" ones.
@@ -6424,10 +6433,10 @@ const CONDITIONS = ['Brand New', 'Like New', 'Excellent', 'Good'];
     const loose = list.filter(n => /flash/.test(n) && !/image|tts|live|audio|embed|robotics|computer/.test(n) && !strict.includes(n));
     return [...strict, ...loose];
   }
-  async function geminiRun(parts){
+  async function geminiRun(parts, opts = {}){
     const key = geminiKey(); if (!key) throw gemErr('nokey');
     let last = null; const tried = new Set();
-    const attempt = async (m) => { tried.add(m); const out = await geminiCall(m, key, parts); lsSet(GEM_AUTO_STORE, m); return out; };
+    const attempt = async (m) => { tried.add(m); const out = await geminiCall(m, key, parts, opts); lsSet(GEM_AUTO_STORE, m); return out; };
     for (const m of [...new Set([geminiModel(), lsGet(GEM_AUTO_STORE), ...GEM_MODELS].filter(Boolean))]){
       try{ return await attempt(m); } catch(err){ if (err.gem === 'model' || err.gem === 'timeout'){ last = err; continue; } throw err; }
     }
@@ -6475,7 +6484,7 @@ const CONDITIONS = ['Brand New', 'Like New', 'Excellent', 'Good'];
   };
 
   const scanOverlay = document.getElementById('scanOverlay');
-  const sc = { step: 'pick', file: null, url: '', f: { categoryId: '', brand: '', productName: '', description: '' }, ai: null, created: null, setupOnly: false, busy: false };
+  const sc = { step: 'pick', file: null, extra: [], hint: '', url: '', f: { categoryId: '', brand: '', productName: '', description: '' }, ai: null, created: null, setupOnly: false, busy: false };
   const scanBody = document.getElementById('scanBody'), scanFoot = document.getElementById('scanFoot');
   const maskKey = (k) => k ? k.slice(0, 4) + '…' + k.slice(-3) : '';
 
@@ -6496,7 +6505,7 @@ const CONDITIONS = ['Brand New', 'Like New', 'Excellent', 'Good'];
   function scanStep(step, extra = {}){
     sc.step = step; Object.assign(sc, extra);
     const T = (t, sub) => { document.getElementById('scanTitle').textContent = t; document.getElementById('scanSub').textContent = sub || ''; };
-    const drop = (id, big, small) => `<label class="scan-drop" id="${id}" for="scanFile"><div class="ico"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M14.5 4h-5L7 7H4a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V9a2 2 0 0 0-2-2h-3l-2.5-3z"/><circle cx="12" cy="13" r="3"/></svg></div><b>${big}</b><small>${small}</small></label><input type="file" id="scanFile" accept="image/*" hidden>`;
+    const drop = (id, big, small, multi) => `<label class="scan-drop" id="${id}" for="scanFile"><div class="ico"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M14.5 4h-5L7 7H4a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V9a2 2 0 0 0-2-2h-3l-2.5-3z"/><circle cx="12" cy="13" r="3"/></svg></div><b>${big}</b><small>${small}</small></label><input type="file" id="scanFile" accept="image/*" ${multi ? 'multiple' : ''} hidden>`;
     if (step === 'setup'){
       T('Set up photo scan', 'One-time setup — the key stays in this browser only.');
       const k = geminiKey();
@@ -6510,7 +6519,8 @@ const CONDITIONS = ['Brand New', 'Like New', 'Excellent', 'Good'];
     } else if (step === 'pick' || step === 'repick'){
       const re = step === 'repick';
       T(re ? 'Choose the item photo' : 'Scan product photo', re ? 'Pick the photo to use for this item, or skip for now.' : 'Upload a photo of the item — name, brand and category are filled in for you.');
-      scanBody.innerHTML = drop('scanDrop', re ? 'Choose the item photo' : 'Take or choose a photo of the item', 'A clear photo of the whole item works best. Brand tags and logos help.');
+      scanBody.innerHTML = drop('scanDrop', re ? 'Choose the item photo' : 'Take or choose a photo of the item', re ? 'A clear photo of the whole item works best.' : 'You can pick up to 3 photos at once: the whole item first, then the brand tag, the care label or a close-up of the print. More photos = better details.', !re)
+        + (re ? '' : `<div class="ship-sec" style="margin-top:14px;"><label for="scanHint" style="display:block;margin-bottom:4px;">What do you already know? <small style="font-weight:400;opacity:.6;">optional</small></label><input id="scanHint" type="text" maxlength="160" autocomplete="off" value="${esc(sc.hint)}" placeholder="e.g. Supreme x The North Face, 2009 · or what Google Lens found"><p class="fld-note" style="margin-top:6px;">Anything you type here is trusted and used to write a more exact name and description.</p></div>`);
       scanFoot.innerHTML = re ? '<span style="margin-right:auto"></span>' + btn('scanSkipPhoto', 'Skip for now') : (btn('scanKeyBtn', 'Key settings') + '<span style="margin-right:auto"></span>' + btn('scanManual', 'Skip scan — fill in myself'));
     } else if (step === 'busy' || step === 'creating' || step === 'uploading'){
       const msg = { busy: 'Reading the photo…', creating: 'Creating the product…', uploading: 'Uploading the photo…' }[step];
@@ -6520,13 +6530,13 @@ const CONDITIONS = ['Brand New', 'Like New', 'Excellent', 'Good'];
       const ai = sc.ai, low = !ai || ai.confidence === 'low' || (!sc.f.brand && !sc.f.productName);
       T('Check the details', 'Fix anything that looks off, then create the product.');
       const brands = [...new Set(hotProducts.map(p => p.brand).concat(allProductsForCounts.map(p => p.brand)).filter(Boolean))].sort().slice(0, 300);
-      scanBody.innerHTML = `${sc.error ? `<div class="scan-conf low">${esc(sc.error)} You can fill the fields in yourself.</div>` : ai ? `<div class="scan-conf ${low ? 'low' : ''}">${low ? 'The AI was not sure — please check every field.' : 'Filled in by AI from your photo — please double-check, it can be wrong.'}</div>` : ''}
+      scanBody.innerHTML = `${sc.error ? `<div class="scan-conf low">${esc(sc.error)} You can fill the fields in yourself.</div>` : ai ? `<div class="scan-conf ${low ? 'low' : ''}">${ai.searched ? 'Matched using a web search. ' : ''}${low ? 'The AI was not sure — please check every field.' : 'Filled in by AI from your photo — please double-check, it can be wrong.'}</div>` : ''}
         <div class="scan-prev">${sc.url ? `<img src="${esc(sc.url)}" alt="Your photo">` : ''}
           <div class="scan-fields">
             <div><label for="scCat">Category${ai && sc.f.categoryId && matchCategory(ai.category) === sc.f.categoryId ? '<span class="tag">AI</span>' : ''}</label><select id="scCat"><option value="">Choose a category…</option>${categories.map(c => `<option value="${esc(c.id)}" ${c.id === sc.f.categoryId ? 'selected' : ''}>${esc(c.name)}</option>`).join('')}</select></div>
             <div><label for="scBrand">Brand${ai && ai.brand && sc.f.brand === ai.brand ? '<span class="tag">AI</span>' : ''}</label><input id="scBrand" type="text" list="scBrands" maxlength="60" autocomplete="off" value="${esc(sc.f.brand)}" placeholder="e.g. Fila Heritage"><datalist id="scBrands">${brands.map(b => `<option value="${esc(b)}"></option>`).join('')}</datalist></div>
-            <div><label for="scName">Product name${ai && ai.productName && sc.f.productName === ai.productName ? '<span class="tag">AI</span>' : ''}</label><input id="scName" type="text" maxlength="80" autocomplete="off" value="${esc(sc.f.productName)}" placeholder="e.g. Fila Heritage Crewneck"></div>
-            <div><label for="scDesc">Description${ai && ai.description && sc.f.description === ai.description ? '<span class="tag">AI</span>' : ''}</label><input id="scDesc" type="text" maxlength="140" autocomplete="off" value="${esc(sc.f.description)}" placeholder="e.g. Embroidered crewneck · Black/Gold"></div>
+            <div><label for="scName">Product name${ai && ai.productName && sc.f.productName === ai.productName ? '<span class="tag">AI</span>' : ''}</label><input id="scName" type="text" maxlength="100" autocomplete="off" value="${esc(sc.f.productName)}" placeholder="e.g. Fila Heritage Crewneck"></div>
+            <div><label for="scDesc">Description${ai && ai.description && sc.f.description === ai.description ? '<span class="tag">AI</span>' : ''}</label><textarea id="scDesc" rows="4" maxlength="400" autocomplete="off" placeholder="e.g. Embroidered crewneck · Black/Gold" style="width:100%;resize:vertical;">${esc(sc.f.description)}</textarea></div>
           </div></div>`;
       scanFoot.innerHTML = btn('scanRetry', sc.file ? 'Choose another photo' : 'Back') + '<span style="margin-right:auto"></span>' + btn('scanCreate', 'Create product', 'btn-gold');
     } else if (step === 'photo'){
@@ -6537,28 +6547,36 @@ const CONDITIONS = ['Brand New', 'Like New', 'Excellent', 'Good'];
   }
   const scanSet = () => { const g = (id) => { const e = document.getElementById(id); return e ? e.value.trim() : ''; }; if (document.getElementById('scName')) sc.f = { categoryId: document.getElementById('scCat').value, brand: g('scBrand'), productName: g('scName'), description: g('scDesc') }; };
 
-  async function scanHandleFile(file){
+  async function scanHandleFile(file, more = []){
     if (!file) return;
     if (!/^image\//.test(file.type)){ showToast({ type: 'err', title: 'Not a photo', message: 'Choose an image file (JPG, PNG, WEBP).' }); return; }
+    more = (more || []).filter(f => /^image\//.test(f.type)).slice(0, 2);
+    const hintEl = document.getElementById('scanHint'); if (hintEl) sc.hint = hintEl.value.trim().slice(0, 160);
     if (sc.step === 'repick'){ return scanUploadPhoto(file); }
     if (sc.url) URL.revokeObjectURL(sc.url);
-    sc.file = file; sc.url = URL.createObjectURL(file); sc.ai = null; sc.error = '';
+    sc.file = file; sc.extra = more; sc.url = URL.createObjectURL(file); sc.ai = null; sc.error = '';
     scanStep('busy'); sc.busy = true;
     try{
       const img = await prepareForAi(file);
       const cats = categories.map(c => c.name);
       const brands = [...new Set(hotProducts.map(p => p.brand).filter(Boolean))].slice(0, 60);
-      const out = await geminiRun([{ text:
-        `You catalogue second-hand (thrift) clothing for an online shop. Look at the photo of ONE item and identify it.\n` +
-        `Reply with ONLY this JSON: {"brand":"","productName":"","category":"","description":"","confidence":"high|medium|low"}\n` +
-        `- brand: the clothing brand ONLY if you can see it (logo, tag, label, printed text) or clearly recognise the design; otherwise "". Never guess. Use normal capitalisation.\n` +
+      const extraImgs = []; for (const f of sc.extra) extraImgs.push(await prepareForAi(f));
+      const prompt =
+        `You are an expert authenticator and cataloguer of second-hand (thrift), streetwear and vintage clothing for an online shop. Identify the ONE item shown as exactly as you can.\n` +
+        `The first image is the item; ${extraImgs.length ? 'the other image(s) are the brand tag / label / close-ups of the same item. ' : ''}Read every visible logo, tag, label and printed text. Use web search to match the item to its exact release (collaboration, line, model name, season/year) the way Google Lens would.\n` +
+        (sc.hint ? `The seller says: "${sc.hint}". Treat this as true and use it.\n` : '') +
+        `Reply with ONLY this JSON, nothing else: {"brand":"","productName":"","category":"","description":"","confidence":"high|medium|low"}\n` +
+        `- brand: the clothing brand; for a collaboration write both, e.g. "Supreme x The North Face". Only if you can see it, recognise the design, or the web match is solid; otherwise "". Normal capitalisation.\n` +
         (brands.length ? `  Brands already in the shop (reuse the same spelling when it matches): ${brands.join(', ')}.\n` : '') +
-        `- productName: short shop-style name: brand (if known) + style/line + garment type, e.g. "Nike Windrunner Jacket" or "Fila Heritage Crewneck". Maximum 6 words. If the exact line is unknown use brand + garment type. No colours, sizes or prices.\n` +
+        `- productName: the exact product name as sold, without repeating the brand twice: brand + line/model + garment type, e.g. "Supreme x The North Face Summit Series Day Jacket" or "Nike Windrunner Jacket". Maximum 10 words. If the exact model is unknown use brand + garment type. No colours, sizes or prices.\n` +
         `- category: choose EXACTLY one of these shop categories, copied exactly: ${cats.map(c => '"' + c + '"').join(', ')}. If none fits, "".\n` +
-        `- description: one short line for the shop listing, max 90 characters, in the style "Embroidered crewneck · Black/Gold": garment details, main colours, notable features (logo, print, zipper, hood, material only if visible). Do not mention size, price, or condition you cannot see.\n` +
-        `- confidence: how sure you are about brand and product name.` },
-        { inline_data: { mime_type: img.mime, data: img.b64 } }]);
-      sc.ai = { brand: String(out.brand || '').trim().slice(0, 60), productName: String(out.productName || '').trim().slice(0, 80), category: String(out.category || ''), description: String(out.description || '').trim().slice(0, 140), confidence: ['high', 'medium', 'low'].includes(out.confidence) ? out.confidence : 'medium' };
+        `- description: a detailed, factual listing description, 150-300 characters, written as short phrases separated by " · ". Include, when known or visible: the release/season/year (e.g. SS09), collaboration or special edition, the print or design (e.g. all-over New York City skyline print), colourway, construction (full zip, hood, pockets, lining), fabric/material, and distinctive logos or embroidery. Do not mention size, price, condition or the shop. Never invent facts you cannot see or verify; leave a detail out instead.\n` +
+        `- confidence: how sure you are about brand and product name.`;
+      const parts = [{ text: prompt }, { inline_data: { mime_type: img.mime, data: img.b64 } }, ...extraImgs.map(x => ({ inline_data: { mime_type: x.mime, data: x.b64 } }))];
+      let out;
+      try{ out = await geminiRun(parts, { search: true }); }                       // web-search grounded, like Google Lens
+      catch(e){ if (e.gem === 'key' || e.gem === 'nokey' || e.gem === 'blocked') throw e; out = await geminiRun(parts); }   // otherwise fall back to a plain read
+      sc.ai = { brand: String(out.brand || '').trim().slice(0, 60), productName: String(out.productName || '').trim().slice(0, 100), category: String(out.category || ''), description: String(out.description || '').trim().slice(0, 400), searched: !!out.__searched, confidence: ['high', 'medium', 'low'].includes(out.confidence) ? out.confidence : 'medium' };
       const mc = matchCategory(sc.ai.category);
       sc.f = { categoryId: mc || sc.f.categoryId || '', brand: sc.ai.brand, productName: sc.ai.productName, description: sc.ai.description };
       sc.error = '';
@@ -6613,10 +6631,10 @@ const CONDITIONS = ['Brand New', 'Like New', 'Excellent', 'Good'];
     openAttribute(c.id);
   }
 
-  scanBody.addEventListener('change', (e) => { if (e.target.id === 'scanFile'){ const f = e.target.files && e.target.files[0]; e.target.value = ''; scanHandleFile(f); } });
+  scanBody.addEventListener('change', (e) => { if (e.target.id === 'scanFile'){ const all = [...(e.target.files || [])]; e.target.value = ''; scanHandleFile(all[0], all.slice(1)); } });
   scanBody.addEventListener('dragover', (e) => { if (e.target.closest('#scanDrop')){ e.preventDefault(); document.getElementById('scanDrop').classList.add('over'); } });
   scanBody.addEventListener('dragleave', () => { const d = document.getElementById('scanDrop'); if (d) d.classList.remove('over'); });
-  scanBody.addEventListener('drop', (e) => { if (!e.target.closest('#scanDrop')) return; e.preventDefault(); scanHandleFile(e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0]); });
+  scanBody.addEventListener('drop', (e) => { if (!e.target.closest('#scanDrop')) return; e.preventDefault(); { const all = [...((e.dataTransfer && e.dataTransfer.files) || [])]; scanHandleFile(all[0], all.slice(1)); } });
   const scanClick = async (e) => {
     const id = (e.target.closest('button') || {}).id; if (!id) return;
     if (id === 'scanSaveKey' || id === 'scanTestKey'){
@@ -6749,7 +6767,7 @@ const CONDITIONS = ['Brand New', 'Like New', 'Excellent', 'Good'];
             <div class="grid2">
               <div><label>Product Name</label><input type="text" data-a-field="productName" value="${esc(d.productName)}" placeholder="Fila Heritage Crewneck"></div>
               <div><label>Brand</label><input type="text" data-a-field="brand" value="${esc(d.brand)}" placeholder="Fila Heritage"></div>
-              <div class="span2"><label>Description</label><input type="text" data-a-field="item" value="${esc(d.item)}" placeholder="Embroidered crewneck · Black/Gold"></div>
+              <div class="span2"><label>Description</label><textarea data-a-field="item" rows="3" maxlength="400" style="width:100%;resize:vertical;" placeholder="Embroidered crewneck · Black/Gold">${esc(d.item)}</textarea></div>
               <div class="span2"><label>Remarks</label><input type="text" data-a-field="remarks" value="${esc(d.remarks)}" placeholder="Condition notes, flaws, etc."></div>
             </div>
           </div>
